@@ -1,0 +1,189 @@
+# ═══════════════════════════════════════════════════════════════════
+# build.ps1 — Build the Juggler standalone D3D11 screensaver
+# Run from the Standalone/ directory.
+#
+# Automatically finds MSVC (cl.exe), or installs the C++ workload
+# if only the VS Build Tools shell is present.
+# Does NOT require CMake — builds directly with cl.exe.
+# ═══════════════════════════════════════════════════════════════════
+
+$ErrorActionPreference = "Stop"
+$scriptDir = $PSScriptRoot
+
+# ─── Step 1: Locate vswhere ──────────────────────────────────────
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+if (-not (Test-Path $vswhere)) {
+    Write-Host "ERROR: Visual Studio Installer not found." -ForegroundColor Red
+    Write-Host "Install Visual Studio Build Tools from:"
+    Write-Host "  https://visualstudio.microsoft.com/downloads/#build-tools"
+    exit 1
+}
+
+# ─── Step 2: Find an installation with VC tools ──────────────────
+$vsPath = & $vswhere -latest -products * `
+    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+    -property installationPath 2>$null
+
+if (-not $vsPath) {
+    # No C++ workload found.  Offer to install it.
+    $anyVS = & $vswhere -latest -products * -property installationPath 2>$null
+    if ($anyVS) {
+        Write-Host "Visual Studio found at: $anyVS" -ForegroundColor Yellow
+        Write-Host "BUT the C++ Desktop workload is NOT installed." -ForegroundColor Yellow
+        Write-Host ""
+        Write-Host "Installing the C++ build tools now (this may take a few minutes)..." -ForegroundColor Cyan
+        Write-Host ""
+
+        $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+        $setupExe    = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+
+        # Determine which installer exe to use
+        $installerExe = $null
+        if (Test-Path $setupExe)      { $installerExe = $setupExe }
+        elseif (Test-Path $vsInstaller) { $installerExe = $vsInstaller }
+
+        if ($installerExe) {
+            # Figure out the product ID (BuildTools, Community, etc.)
+            $productId = & $vswhere -latest -products * -property productId 2>$null
+            if (-not $productId) { $productId = "Microsoft.VisualStudio.Product.BuildTools" }
+
+            Write-Host "Running: $installerExe modify --installPath `"$anyVS`" --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive" -ForegroundColor DarkGray
+            Start-Process -FilePath $installerExe -ArgumentList @(
+                "modify",
+                "--installPath", "`"$anyVS`"",
+                "--add", "Microsoft.VisualStudio.Workload.VCTools",
+                "--includeRecommended",
+                "--passive"
+            ) -Wait -NoNewWindow
+
+            # Re-check
+            $vsPath = & $vswhere -latest -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+                -property installationPath 2>$null
+        }
+    }
+
+    if (-not $vsPath) {
+        Write-Host ""
+        Write-Host "ERROR: Could not find or install MSVC C++ tools." -ForegroundColor Red
+        Write-Host ""
+        Write-Host "Please install manually:" -ForegroundColor Yellow
+        Write-Host "  1. Open Visual Studio Installer"
+        Write-Host "  2. Click 'Modify' on your Build Tools installation"
+        Write-Host "  3. Check 'Desktop development with C++'"
+        Write-Host "  4. Click 'Install' and re-run this script"
+        Write-Host ""
+        Write-Host "Or install from command line (admin):" -ForegroundColor Yellow
+        Write-Host "  winget install Microsoft.VisualStudio.2022.BuildTools --override `"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive`""
+        exit 1
+    }
+}
+
+Write-Host "Visual Studio with C++ found at: $vsPath" -ForegroundColor Green
+
+# ─── Step 3: Find vcvarsall.bat to set up the environment ────────
+$vcvarsall = $null
+$vcToolsDir = Join-Path $vsPath "VC\Auxiliary\Build"
+if (Test-Path (Join-Path $vcToolsDir "vcvarsall.bat")) {
+    $vcvarsall = Join-Path $vcToolsDir "vcvarsall.bat"
+}
+if (-not $vcvarsall) {
+    # Search deeper
+    $found = Get-ChildItem $vsPath -Recurse -Filter "vcvarsall.bat" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($found) { $vcvarsall = $found.FullName }
+}
+if (-not $vcvarsall) {
+    Write-Host "ERROR: vcvarsall.bat not found under $vsPath" -ForegroundColor Red
+    exit 1
+}
+
+Write-Host "Using: $vcvarsall" -ForegroundColor DarkGray
+
+# ─── Step 4: Embed shaders as C string literals ─────────────────
+Write-Host "Embedding shaders..." -ForegroundColor DarkGray
+$embedHeader = Join-Path $scriptDir "juggler_shaders_embedded.h"
+$vsHlsl = Join-Path $scriptDir "shaders\juggler_vs.hlsl"
+$psHlsl = Join-Path $scriptDir "shaders\juggler_ps.hlsl"
+
+$sb = [System.Text.StringBuilder]::new()
+$sb.AppendLine("/* Auto-generated by build.ps1 -- do not edit */") | Out-Null
+$sb.AppendLine("") | Out-Null
+
+foreach ($info in @(
+    @{ Path = $vsHlsl; Var = "g_vsSource" },
+    @{ Path = $psHlsl; Var = "g_psSource" }
+)) {
+    $lines = Get-Content $info.Path
+    $sb.AppendLine("static const char $($info.Var)[] =") | Out-Null
+    foreach ($line in $lines) {
+        $escaped = $line -replace '\\', '\\\\' -replace '"', '\"'
+        $sb.AppendLine("    `"$escaped\n`"") | Out-Null
+    }
+    $sb.AppendLine(";") | Out-Null
+    $sb.AppendLine("") | Out-Null
+}
+[System.IO.File]::WriteAllText($embedHeader, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
+
+# ─── Step 5: Build using cl.exe through cmd /c ───────────────────
+$outDir = Join-Path $scriptDir "build"
+if (-not (Test-Path $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+
+Write-Host ""
+Write-Host "=== Compiling juggler.exe ===" -ForegroundColor Cyan
+
+# Build via cmd to source vcvarsall environment
+$srcFile = Join-Path $scriptDir "juggler_scr.c"
+$exeFile = Join-Path $outDir "juggler.exe"
+$scrFile = Join-Path $outDir "juggler.scr"
+
+# Use /wd4996 to suppress deprecation warnings, /O2 for optimization
+$buildCmd = @"
+call "$vcvarsall" x64 >nul 2>&1 && cl /nologo /O2 /W3 /wd4996 /D_CRT_SECURE_NO_WARNINGS /DWIN32 /Fe:"$exeFile" "$srcFile" d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib /link /SUBSYSTEM:WINDOWS /OUT:"$exeFile"
+"@
+
+$result = cmd /c $buildCmd 2>&1
+$exitCode = $LASTEXITCODE
+
+# Show output
+$result | ForEach-Object { Write-Host $_ }
+
+if ($exitCode -ne 0) {
+    Write-Host ""
+    Write-Host "BUILD FAILED (exit code $exitCode)" -ForegroundColor Red
+    exit 1
+}
+
+# Copy exe → scr
+if (Test-Path $exeFile) {
+    Copy-Item $exeFile $scrFile -Force
+
+    # Clean up .obj file left by cl.exe
+    $objFile = Join-Path $scriptDir "juggler_scr.obj"
+    if (Test-Path $objFile) { Remove-Item $objFile -Force }
+    # cl may also drop obj in current directory
+    $objFile2 = Join-Path $outDir "juggler_scr.obj"
+    if (Test-Path $objFile2) { Remove-Item $objFile2 -Force }
+
+    $exeSize = (Get-Item $exeFile).Length
+
+    Write-Host ""
+    Write-Host "=== BUILD SUCCEEDED ===" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "  juggler.exe   $([math]::Round($exeSize/1024, 1)) KB" -ForegroundColor White
+    Write-Host "  juggler.scr   $([math]::Round($exeSize/1024, 1)) KB  (copy of .exe)" -ForegroundColor White
+    Write-Host ""
+    Write-Host "  Shaders are EMBEDDED — single file, no extra folders needed." -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Output directory: $outDir" -ForegroundColor DarkGray
+    Write-Host ""
+    Write-Host "To test:"
+    Write-Host "  .\build\juggler.exe            # windowed mode (Esc to quit)"
+    Write-Host "  .\build\juggler.scr /s          # fullscreen screensaver mode"
+    Write-Host ""
+    Write-Host "To install as Windows screensaver:"
+    Write-Host "  Copy juggler.scr to C:\Windows\System32\"
+    Write-Host "  Then: Settings > Personalization > Lock screen > Screen saver"
+} else {
+    Write-Host "ERROR: Output file not found." -ForegroundColor Red
+    exit 1
+}
